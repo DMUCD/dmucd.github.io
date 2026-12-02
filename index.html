@@ -1503,12 +1503,17 @@
   //                                       其占位图，由 iconUsable ≥8px 挡掉其中纯 1×1 透明占位，
   //                                       剩余风险接受——覆盖率实测收益大于偶发占位的代价）
   // 全部失败 → 本会话黑名单，保留首字母彩色占位。
+  // 静态快照优化（v270）：候选地址由 5 个减到 2 个。
+  // 旧链会依次试 favicon.ico / favicon.png / apple-touch-icon.png /
+  // apple-touch-icon-precomposed.png / favicon.im，单域名最坏 5 个请求，
+  // 396 个域名实测打出 1669 个请求、3.3MB，其中 733 个是 404 或超时。
+  // 实测（30 个随机域名）：自站 favicon.ico 直接可用率 50%，
+  // favicon.im 跟随跳转后可用率约 95%，且对方站点 403/302 时它仍能取到。
+  // 因此保留"自站 ico 优先（同源、最快）→ favicon.im 兜底"两档即可，
+  // 中间的 png 与 apple-touch 两档收益低、失败率高，直接去掉。
   function iconPaths(host) {
     return [
       'https://' + host + '/favicon.ico',
-      'https://' + host + '/favicon.png',
-      'https://' + host + '/apple-touch-icon.png',
-      'https://' + host + '/apple-touch-icon-precomposed.png',
       'https://favicon.im/' + host
     ];
   }
@@ -1575,6 +1580,39 @@
     var ICON_BUSY = 0;
     var ICON_MAX_CONN = 6; // 同时在途 host 数上限
     var ICON_TO_MS = 2500; // 单候选超时：挂起连接 2.5s 即跳下一候选
+
+    /* v270 静态快照优化：图标探测结果持久缓存 + 可视区懒加载。
+       原来 552 个站点 ≈ 396 个域名 × 5 个候选地址全量并发探测，实测 1669 个请求、
+       3.3MB 流量，且把 load 事件拖到 181 秒。现在：
+         ① 只给可视区内的站点抓图标，滚动到才抓；
+         ② 抓过的结果（成功地址 / 彻底失败）存 localStorage，回访时最多 1 个请求或 0 个。 */
+    var ICON_STORE_KEY = 'dmucd-icon-cache-v1';
+    var ICON_STORE_TTL = 30 * 24 * 3600 * 1000;
+    var ICON_STORE = (function () {
+      try {
+        var o = JSON.parse(localStorage.getItem(ICON_STORE_KEY) || '{}');
+        return (o && typeof o === 'object') ? o : {};
+      } catch (e) { return {}; }
+    })();
+    var ICON_STORE_DIRTY = 0, ICON_STORE_TIMER = 0;
+    function iconStoreSave() {
+      ICON_STORE_DIRTY = 1;
+      if (ICON_STORE_TIMER) return;
+      ICON_STORE_TIMER = setTimeout(function () {
+        ICON_STORE_TIMER = 0;
+        if (!ICON_STORE_DIRTY) return;
+        ICON_STORE_DIRTY = 0;
+        try {
+          var now = Date.now(), out = {};
+          for (var k in ICON_STORE) {
+            var v = ICON_STORE[k];
+            if (v && (now - v.t) < ICON_STORE_TTL) out[k] = v;
+          }
+          ICON_STORE = out;
+          localStorage.setItem(ICON_STORE_KEY, JSON.stringify(out));
+        } catch (e) { /* 存储不可用则不缓存 */ }
+      }, 1200);
+    }
     // v114：绘制任务按帧分片。缓存命中时一次要给几百个节点补画，全同步会拉出一个长任务
     // （切「全部」时 519 个站点全在缓存里 → 单任务数秒 → 浏览器判定无响应）。
     // 这里每帧最多画 ICON_PAINT_PER_FRAME 个，单任务压到几十毫秒内。
@@ -1641,7 +1679,13 @@
     // 逐候选尝试（各带超时）；idx 越界即终结
     function iconTry(host, rec, urls, idx) {
       if (rec.done) return; // 竞态防御：超时接管后其他回调已终结
-      if (idx >= urls.length) { rec.done = true; iconFinish(host); return; }
+      if (idx >= urls.length) {
+        rec.done = true;
+        ICON_STORE[host] = { u: '', t: Date.now() }; // 记下无可用图标，避免回访再跑一遍候选链
+        iconStoreSave();
+        iconFinish(host);
+        return;
+      }
       var probe = new Image();
       var active = true; // 代际开关：超时接管后，旧 probe 迟到的回调一律忽略
       var timer = setTimeout(function() {
@@ -1660,7 +1704,12 @@
         if (!active) return;
         active = false;
         clearTimeout(timer);
-        if (iconUsable(probe)) { rec.img = probe; rec.done = true; iconFinish(host); }
+        if (iconUsable(probe)) {
+          rec.img = probe; rec.done = true;
+          ICON_STORE[host] = { u: urls[idx], t: Date.now() }; // 记下命中地址，回访直连
+          iconStoreSave();
+          iconFinish(host);
+        }
         else iconTry(host, rec, urls, idx + 1); // 极小占位图当无效，推进下一候选
       };
       probe.onerror = function() {
@@ -1677,20 +1726,75 @@
         var host = ICON_QUEUE.shift();
         var rec = ICON_CACHE[host];
         if (!rec || rec.done) continue; // 防御：已被处理过的 host 不重复启动
+        var hit = ICON_STORE[host];
+        if (hit) {
+          // 命中缓存：上次就没图标 → 直接保留首字母；上次成功 → 只试那一个地址
+          if (!hit.u) { rec.done = true; delete ICON_WAIT[host]; continue; }
+          ICON_BUSY++;
+          iconTry(host, rec, [hit.u], 0);
+          continue;
+        }
         ICON_BUSY++;
         iconTry(host, rec, iconPaths(host), 0);
       }
     }
+    // 可视区判定：上下各留 200px 余量，滚动时提前一点抓
+    function iconInView(el) {
+      if (!el.getBoundingClientRect) return true;
+      var r = el.getBoundingClientRect();
+      var h = window.innerHeight || 800;
+      return r.bottom >= -200 && r.top <= h + 200;
+    }
+    var ICON_IO = null, ICON_IO_SLOTS = [];
+    function iconObserve(slots) {
+      if (!slots.length) return;
+      if (!('IntersectionObserver' in window)) { hydrateSlots(slots); return; } // 老浏览器：退回全量
+      if (!ICON_IO) {
+        ICON_IO = new IntersectionObserver(function (entries) {
+          var hot = [];
+          for (var i = 0; i < entries.length; i++) {
+            if (!entries[i].isIntersecting) continue;
+            ICON_IO.unobserve(entries[i].target);
+            hot.push(entries[i].target);
+          }
+          if (hot.length) hydrateSlots(hot);
+        }, { rootMargin: '200px' });
+      }
+      for (var i = 0; i < slots.length; i++) ICON_IO.observe(slots[i]);
+    }
+    // 首屏渲染后不抢 load：等 load 完成（或已完成后走空闲回调）再开始抓图标
+    function scheduleIconHydrate() {
+      var run = function () {
+        if (window.requestIdleCallback) requestIdleCallback(hydrateIcons, { timeout: 800 });
+        else setTimeout(hydrateIcons, 120);
+      };
+      if (document.readyState === 'complete') run();
+      else window.addEventListener('load', run, { once: true });
+    }
     function hydrateIcons() {
-      // 历史坑：早期为规避"长按弹系统图片菜单"，曾对触屏设备整段 return，导致移动端图标全失。
-      // 现用 canvas 烘焙（paintToCanvas），触屏与桌面一致显示。
-      // 上一轮 render 遗留的待画节点已随旧 DOM 脱离文档，丢弃，避免白跑。
+      // 全量扫描：可视区内的立即处理，其余交给 IntersectionObserver
+      var all = document.querySelectorAll('.site-icon[data-host]');
+      if (!all.length) return;
+      var now = [], later = [];
+      for (var i = 0; i < all.length; i++) {
+        var el = all[i];
+        if (el.dataset.custom === '1' || el.dataset.resolved === '1') continue;
+        var host = el.getAttribute('data-host');
+        if (!host) continue;
+        var rec = ICON_CACHE[host];
+        if ((rec && rec.done) || iconInView(el)) now.push(el);
+        else later.push(el);
+      }
+      if (now.length) hydrateSlots(now);
+      iconObserve(later);
+    }
+    function hydrateSlots(slots) {
       ICON_PAINT_TODO.length = 0;
       if (ICON_PAINT_RAF) {
         (window.cancelAnimationFrame || clearTimeout)(ICON_PAINT_RAF);
         ICON_PAINT_RAF = 0;
       }
-      var slots = document.querySelectorAll('.site-icon[data-host]');
+      // 传进来的 slots 已经是"该处理的"那批；已画过的照样跳过
       var cachedJobs = []; // 缓存命中、待补画的节点
       for (var i = 0; i < slots.length; i++) {
         var el = slots[i];
@@ -2021,7 +2125,7 @@
     var masonry = document.getElementById('masonry');
     masonry.innerHTML = html;
     masonry.style.display = 'block';
-    hydrateIcons(); // 渲染后异步抓取各站点 favicon
+    scheduleIconHydrate(); // 等 load/空闲后再抓 favicon，且只抓可视区
     // 每张卡片随机微倾斜（-1.8° ~ +1.8°），悬停回正
     var cards = masonry.querySelectorAll('.cat-card');
     for (var i = 0; i < cards.length; i++) {
@@ -3689,16 +3793,78 @@
   var ICON_HOST_FIX = {
     'creator.xiaohongshu.com': 'www.xiaohongshu.com'
   };
+  // v270：候选地址 5 → 2（自站 ico 优先，favicon.im 兜底）。理由见上方卡片图标同款注释。
   function tileIconPaths(host) {
     return [
       'https://' + host + '/favicon.ico',
-      'https://' + host + '/favicon.png',
-      'https://' + host + '/apple-touch-icon.png',
-      'https://' + host + '/apple-touch-icon-precomposed.png',
       'https://favicon.im/' + host
     ];
   }
   var TILE_ICONS = {}, TILE_QUEUE = [], TILE_BUSY = 0, TILE_MAX = 4;
+  /* v270 起始页磁贴同理：552 个磁贴 = 552 个域名，旧代码一次性全量探测，
+     每个域名最坏 5 个候选，实测打出上千请求、把 load 拖到三分钟。
+     这里补两件事：① 只抓可视区内的磁贴，滚到才抓；② 结果存 localStorage，回访零请求。 */
+  var TILE_STORE_KEY = 'dmucd-tile-icons-v1';
+  var TILE_STORE_TTL = 30 * 24 * 3600 * 1000;
+  var TILE_STORE = (function () {
+    try {
+      var o = JSON.parse(localStorage.getItem(TILE_STORE_KEY) || '{}');
+      return (o && typeof o === 'object') ? o : {};
+    } catch (e) { return {}; }
+  })();
+  var TILE_STORE_TIMER = 0;
+  function tileStoreSave() {
+    if (TILE_STORE_TIMER) return;
+    TILE_STORE_TIMER = setTimeout(function () {
+      TILE_STORE_TIMER = 0;
+      try {
+        var now = Date.now(), out = {};
+        for (var k in TILE_STORE) {
+          var v = TILE_STORE[k];
+          if (v && (now - v.t) < TILE_STORE_TTL) out[k] = v;
+        }
+        TILE_STORE = out;
+        localStorage.setItem(TILE_STORE_KEY, JSON.stringify(out));
+      } catch (e) { /* 存储不可用则不缓存 */ }
+    }, 1200);
+  }
+  var TILE_IO = null;
+  function tileInView(el) {
+    if (!el.getBoundingClientRect) return true;
+    var r = el.getBoundingClientRect();
+    var h = window.innerHeight || 800;
+    return r.bottom >= -200 && r.top <= h + 200;
+  }
+  function tileQueueEl(el) {
+    if (!el || el.dataset.painted === '1') return;
+    var host = el.getAttribute('data-host');
+    if (!host) return;
+    var rec = TILE_ICONS[host];
+    if (rec && rec.img) { tilePaint(el, rec.img); return; } // 已抓到：直接画
+    if (rec && rec.done) return;                            // 确认无图标：保留首字母
+    if (!rec) {
+      TILE_ICONS[host] = { img: null, done: false };
+      TILE_QUEUE.push(host);
+    }
+    tilePump();
+  }
+  function tileObserve(els) {
+    if (!els.length) return;
+    if (!('IntersectionObserver' in window)) {
+      for (var j = 0; j < els.length; j++) tileQueueEl(els[j]);
+      return;
+    }
+    if (!TILE_IO) {
+      TILE_IO = new IntersectionObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+          if (!entries[i].isIntersecting) continue;
+          TILE_IO.unobserve(entries[i].target);
+          tileQueueEl(entries[i].target);
+        }
+      }, { rootMargin: '200px' });
+    }
+    for (var i = 0; i < els.length; i++) TILE_IO.observe(els[i]);
+  }
   var TILE_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   function tilePaint(el, img) {
     if (!img || !el || el.dataset.painted === '1') return;
@@ -3727,7 +3893,12 @@
   function tileTry(host, urls, idx) {
     var rec = TILE_ICONS[host];
     if (!rec || rec.done) return;
-    if (idx >= urls.length) { rec.done = true; TILE_BUSY--; tilePump(); return; }
+    if (idx >= urls.length) {
+      rec.done = true;
+      TILE_STORE[host] = { u: '', t: Date.now() }; // 该域名确实没图标，30 天内不再探
+      tileStoreSave();
+      TILE_BUSY--; tilePump(); return;
+    }
     var probe = new Image(), active = true;
     var timer = setTimeout(function () {
       if (!active) return;
@@ -3741,6 +3912,8 @@
       active = false; clearTimeout(timer);
       if ((probe.naturalWidth || 0) >= 8 && (probe.naturalHeight || 0) >= 8) {
         rec.img = probe; rec.done = true;
+        TILE_STORE[host] = { u: urls[idx], t: Date.now() }; // 记住命中地址，回访直连
+        tileStoreSave();
         tilePaintHost(host, probe);
         TILE_BUSY--; tilePump(); return;
       }
@@ -3758,22 +3931,41 @@
       var host = TILE_QUEUE.shift();
       var rec = TILE_ICONS[host];
       if (!rec || rec.done) continue;
+      var hit = TILE_STORE[host];
+      if (hit) {
+        if (!hit.u) { rec.done = true; continue; } // 上次就没图标：零请求
+        TILE_BUSY++;
+        tileTry(host, [hit.u], 0);                 // 上次成功：只试那一个地址
+        continue;
+      }
       TILE_BUSY++;
       tileTry(host, tileIconPaths(host), 0);
     }
   }
+  var TILE_HYDRATE_ARMED = false;
   function hydrateTileIcons() {
+    // 等 load 之后再抓：磁贴图标若在 load 前创建，浏览器会把 load 一直往后拖。
+    // 实测（本地服务）load 前只有 22 个图片请求，却把 load 从 1.2s 拖到 5.7s。
+    if (document.readyState !== 'complete') {
+      if (!TILE_HYDRATE_ARMED) {
+        TILE_HYDRATE_ARMED = true;
+        window.addEventListener('load', function () {
+          TILE_HYDRATE_ARMED = false;
+          hydrateTileIcons();
+        }, { once: true });
+      }
+      return;
+    }
     var els = document.querySelectorAll('.sp-tile-icon[data-host]');
+    var later = [];
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       if (el.dataset.painted === '1') continue;
-      var host = el.getAttribute('data-host');
-      if (!host) continue;
-      var rec = TILE_ICONS[host];
-      if (rec) { if (rec.img) tilePaint(el, rec.img); continue; }
-      TILE_ICONS[host] = { img: null, done: false };
-      TILE_QUEUE.push(host);
+      if (!el.getAttribute('data-host')) continue;
+      if (tileInView(el)) tileQueueEl(el);
+      else later.push(el); // 屏幕外的先不抓，滚到再抓
     }
+    tileObserve(later);
     tilePump();
   }
 
